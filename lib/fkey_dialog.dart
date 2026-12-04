@@ -6,8 +6,11 @@ import 'models.dart';
 /// Lets the user see and change the bytes each F-key sends, per terminal type.
 /// Notation: \e = ESC, \r = CR, \xNN = hex byte. Example F3 = \e[13~
 class FKeyDialog extends StatefulWidget {
-  const FKeyDialog({super.key, required this.type});
+  const FKeyDialog({super.key, required this.type, this.style = FKeyStyle.auto});
   final TermType type;
+
+  /// The code set in use, so the dialog shows the codes the keys really send.
+  final FKeyStyle style;
 
   @override
   State<FKeyDialog> createState() => _FKeyDialogState();
@@ -28,7 +31,7 @@ class _FKeyDialogState extends State<FKeyDialog> {
     _overrides = await KeyOverrideStore.load(widget.type);
     for (var i = 0; i < 12; i++) {
       final k = TermKey.values[i];
-      final text = _overrides[k.name] ?? KeyMap.formatEscapes(KeyMap.defaults(k, widget.type));
+      final text = _overrides[k.name] ?? KeyMap.formatEscapes(KeyMap.defaults(k, widget.type, style: widget.style));
       _ctl[k] = TextEditingController(text: text);
     }
     if (mounted) setState(() => _loaded = true);
@@ -47,7 +50,7 @@ class _FKeyDialogState extends State<FKeyDialog> {
     for (var i = 0; i < 12; i++) {
       final k = TermKey.values[i];
       final text = _ctl[k]!.text.trim();
-      final def = KeyMap.formatEscapes(KeyMap.defaults(k, widget.type));
+      final def = KeyMap.formatEscapes(KeyMap.defaults(k, widget.type, style: widget.style));
       if (text.isNotEmpty && text != def) m[k.name] = text;
     }
     await KeyOverrideStore.save(widget.type, m);
@@ -57,7 +60,7 @@ class _FKeyDialogState extends State<FKeyDialog> {
   void _reset() {
     for (var i = 0; i < 12; i++) {
       final k = TermKey.values[i];
-      _ctl[k]!.text = KeyMap.formatEscapes(KeyMap.defaults(k, widget.type));
+      _ctl[k]!.text = KeyMap.formatEscapes(KeyMap.defaults(k, widget.type, style: widget.style));
     }
   }
 

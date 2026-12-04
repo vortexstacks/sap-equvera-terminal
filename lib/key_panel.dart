@@ -102,7 +102,9 @@ class KeyPanel extends StatelessWidget {
         repeat: repeat,
         minWidth: minWidth,
         minHeight: _kh,
-        onPress: () => session.sendKey(k),
+        // F-keys go through pressFKey: if the host ignores the code, it presses
+        // the matching on-screen button with Enter instead.
+        onPress: () => k.isFunction ? session.pressFKey(k.index + 1) : session.sendKey(k),
       );
 
   @override
@@ -138,6 +140,13 @@ class KeyPanel extends StatelessWidget {
                   minHeight: _kh,
                   active: session.ctrlArmed,
                   onPress: session.toggleCtrl,
+                )),
+              ),
+              Expanded(
+                child: _wrap(KeyButton(
+                  label: 'ClrFld',
+                  minHeight: _kh,
+                  onPress: () => session.clearField(),
                 )),
               ),
               Expanded(child: _wrap(_k(TermKey.left, repeat: true))),
