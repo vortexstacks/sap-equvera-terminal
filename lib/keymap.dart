@@ -54,15 +54,23 @@ extension TermKeyX on TermKey {
 /// Which escape codes F1..F12 send. "auto" follows the terminal type; the others
 /// force one table, because a host can expect a different set than the one it
 /// negotiated (Georgia SoftWorks did not accept the VT220 codes).
-enum FKeyStyle { auto, vt220, vt100, sco, linux, escDigit }
+///
+/// decShift and ss3 keep F1-F4 = ESC O P..S (proven on the client's host) and
+/// differ only for F5-F12:
+///  - decShift: a real VT220 keyboard has no F1-F5 that send codes, so many SAP
+///    hosts put SAP F5..F12 on the VT220 keys F6..F13 (F7 = ESC [ 1 9 ~).
+///  - ss3: the PF letters simply continue (F5 = ESC O T ... F7 = ESC O V).
+enum FKeyStyle { auto, vt220, vt100, sco, linux, escDigit, decShift, ss3 }
 
 String fkeyStyleLabel(FKeyStyle s) => switch (s) {
       FKeyStyle.auto => 'Automatic (follow terminal type)',
       FKeyStyle.vt220 => 'VT220  F2 = ESC [ 1 2 ~',
-      FKeyStyle.vt100 => 'VT100 / xterm  F2 = ESC O Q',
+      FKeyStyle.vt100 => 'VT100 / xterm  F2 = ESC O Q, F7 = ESC [ 1 8 ~',
       FKeyStyle.sco => 'SCO ANSI  F2 = ESC [ N',
       FKeyStyle.linux => 'Linux console  F2 = ESC [ [ B',
       FKeyStyle.escDigit => 'Esc + digit  F2 = ESC 2',
+      FKeyStyle.decShift => 'VT220 keys shifted  F2 = ESC O Q, F7 = ESC [ 1 9 ~',
+      FKeyStyle.ss3 => 'SS3 all keys  F2 = ESC O Q, F7 = ESC O V',
     };
 
 String hexBytes(List<int> b) =>
@@ -104,6 +112,65 @@ class KeyMap {
     7: '\x1b7', 8: '\x1b8', 9: '\x1b9', 10: '\x1b0', 11: '\x1b-', 12: '\x1b=',
   };
 
+  // SAP F5..F12 on the VT220 keys F6..F13 (F1-F4 = PF1-PF4).
+  static const Map<int, String> _decShiftF = {
+    1: '\x1bOP', 2: '\x1bOQ', 3: '\x1bOR', 4: '\x1bOS',
+    5: '\x1b[17~', 6: '\x1b[18~', 7: '\x1b[19~', 8: '\x1b[20~',
+    9: '\x1b[21~', 10: '\x1b[23~', 11: '\x1b[24~', 12: '\x1b[25~',
+  };
+
+  // SS3 letters for every key: ESC O P .. ESC O [
+  static Map<int, String> get _ss3F => {
+        for (var i = 1; i <= 12; i++) i: '${_esc}O${String.fromCharCode(0x4F + i)}',
+      };
+
+  static Map<int, String> _table(FKeyStyle s) => switch (s) {
+        FKeyStyle.vt100 => _vt100F,
+        FKeyStyle.vt220 || FKeyStyle.auto => _vt220F,
+        FKeyStyle.sco => _ansiF,
+        FKeyStyle.linux => _linuxF,
+        FKeyStyle.escDigit => _escDigitF,
+        FKeyStyle.decShift => _decShiftF,
+        FKeyStyle.ss3 => _ss3F,
+      };
+
+  static String _styleShortName(FKeyStyle s) => switch (s) {
+        FKeyStyle.vt100 => 'VT100 / xterm',
+        FKeyStyle.decShift => 'VT220 keys shifted',
+        FKeyStyle.ss3 => 'SS3',
+        FKeyStyle.vt220 || FKeyStyle.auto => 'VT220',
+        FKeyStyle.sco => 'SCO ANSI',
+        FKeyStyle.linux => 'Linux console',
+        FKeyStyle.escDigit => 'Esc + digit',
+      };
+
+  /// Every distinct code any known table uses for F[n], most likely first, with
+  /// the code sets that use it - the candidates "Find F-key codes" tries on the
+  /// host. [styles] lets the probe switch every F-key to a matching set at once.
+  static List<({String name, List<int> bytes, List<FKeyStyle> styles})> candidates(int n) {
+    const order = [
+      FKeyStyle.vt100,
+      FKeyStyle.decShift,
+      FKeyStyle.ss3,
+      FKeyStyle.vt220,
+      FKeyStyle.sco,
+      FKeyStyle.linux,
+      FKeyStyle.escDigit,
+    ];
+    final byCode = <String, List<FKeyStyle>>{};
+    for (final s in order) {
+      byCode.putIfAbsent(_table(s)[n]!, () => []).add(s);
+    }
+    return [
+      for (final e in byCode.entries)
+        (
+          name: '${formatEscapes(e.key.codeUnits)}  (${e.value.map(_styleShortName).join(', ')})',
+          bytes: e.key.codeUnits,
+          styles: e.value,
+        ),
+    ];
+  }
+
   /// Default bytes (before user overrides).
   static List<int> defaults(
     TermKey k,
@@ -121,14 +188,7 @@ class KeyMap {
               TermType.vt220 => FKeyStyle.vt220,
               TermType.ansi => FKeyStyle.sco,
             };
-      final table = switch (eff) {
-        FKeyStyle.vt100 => _vt100F,
-        FKeyStyle.vt220 || FKeyStyle.auto => _vt220F,
-        FKeyStyle.sco => _ansiF,
-        FKeyStyle.linux => _linuxF,
-        FKeyStyle.escDigit => _escDigitF,
-      };
-      return table[n]!.codeUnits;
+      return _table(eff)[n]!.codeUnits;
     }
     final ansi = t == TermType.ansi;
     switch (k) {

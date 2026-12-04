@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'models.dart';
 import 'terminal_screen.dart';
@@ -19,6 +20,8 @@ class _ConnectScreenState extends State<ConnectScreen> {
   final _pass = TextEditingController();
   final _cols = TextEditingController(text: '80');
   final _rows = TextEditingController(text: '24');
+  final _hostFocus = FocusNode(debugLabel: 'host');
+  final _portFocus = FocusNode(debugLabel: 'port');
 
   Protocol _protocol = Protocol.telnet;
   TermType _term = TermType.vt220;
@@ -41,6 +44,8 @@ class _ConnectScreenState extends State<ConnectScreen> {
     for (final c in [_name, _host, _port, _user, _pass, _cols, _rows]) {
       c.dispose();
     }
+    _hostFocus.dispose();
+    _portFocus.dispose();
     super.dispose();
   }
 
@@ -129,6 +134,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
         child: Form(
           key: _form,
           child: ListView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
             padding: const EdgeInsets.all(16),
             children: [
               if (_profiles.isNotEmpty) ...[
@@ -167,9 +173,17 @@ class _ConnectScreenState extends State<ConnectScreen> {
                       flex: 3,
                       child: TextFormField(
                         controller: _host,
+                        focusNode: _hostFocus,
                         validator: _req,
                         autocorrect: false,
-                        keyboardType: TextInputType.url,
+                        enableSuggestions: false,
+                        enableIMEPersonalizedLearning: false,
+                        // Plain text keyboard: switching between URL and number
+                        // keyboards between neighbouring fields confused some IMEs.
+                        keyboardType: TextInputType.text,
+                        textInputAction: TextInputAction.next,
+                        onTapOutside: (_) => _hostFocus.unfocus(),
+                        onFieldSubmitted: (_) => _portFocus.requestFocus(),
                         decoration: const InputDecoration(labelText: 'Host / IP', border: OutlineInputBorder(), isDense: true),
                       ),
                     ),
@@ -177,7 +191,12 @@ class _ConnectScreenState extends State<ConnectScreen> {
                     Expanded(
                       child: TextFormField(
                         controller: _port,
+                        focusNode: _portFocus,
                         keyboardType: TextInputType.number,
+                        inputFormatters: [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(5)],
+                        enableSuggestions: false,
+                        enableIMEPersonalizedLearning: false,
+                        onTapOutside: (_) => _portFocus.unfocus(),
                         validator: (v) {
                           final n = int.tryParse(v ?? '');
                           return (n == null || n < 1 || n > 65535) ? 'Invalid' : null;

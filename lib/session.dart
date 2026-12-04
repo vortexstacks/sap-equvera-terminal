@@ -14,6 +14,10 @@ import 'transport.dart';
 
 enum SessionState { idle, connecting, connected, closed, error }
 
+/// What the host did after an F-key: changed the screen, did nothing visible, or
+/// typed the key codes into a field as text (= codes not recognised).
+enum FKeyReaction { changed, none, typed }
+
 /// Glue between transport, emulator and input handling.
 class TerminalSession extends ChangeNotifier {
   TerminalSession(this.config) : emu = Emulator(cols: config.cols, rows: config.rows) {
@@ -84,6 +88,7 @@ class TerminalSession extends ChangeNotifier {
 
   Future<void> setFKeyStyle(FKeyStyle st) async {
     fkeyStyle = st;
+    _forgetFKeyLearning();
     AppLog.instance.add('KEYS', 'F-key codes set to ${fkeyStyleLabel(st)}');
     notifyListeners();
     await FKeyStyleStore.save(st);
@@ -91,6 +96,7 @@ class TerminalSession extends ChangeNotifier {
 
   Future<void> reloadOverrides() async {
     overrides = await KeyOverrideStore.load(config.termType);
+    _forgetFKeyLearning();
     notifyListeners();
   }
 
@@ -148,32 +154,249 @@ class TerminalSession extends ChangeNotifier {
       style: fkeyStyle,
     );
     sendBytes(bytes, label: k.label);
-    if (k.isFunction && state == SessionState.connected) _watchReaction(k.label);
+    if (k.isFunction && state == SessionState.connected) {
+      _watchReaction(k.label, bytes, notifyIgnored: k.index + 1);
+    }
   }
 
-  /// After an F-key, records what the host did. If the only change is extra
-  /// characters in the field under the cursor, the host did not recognise the
-  /// key codes and typed them as text (the "[13" problem) - say so.
-  Future<void> _watchReaction(String label) async {
-    final before = [for (var r = 0; r < emu.rows; r++) emu.rowText(r)];
-    final cy0 = emu.cy;
-    await _settle();
-    final changed = <int>[];
-    for (var r = 0; r < emu.rows; r++) {
-      if (emu.rowText(r) != before[r]) changed.add(r);
+  /// Called (once per key press) when the host did nothing visible after an
+  /// F-key; the screen uses it to offer "Find F-key codes".
+  void Function(int fkey)? onFKeyIgnored;
+
+  /// Screen text with the cursor position, for the before/after snapshots.
+  List<String> _rows() => [for (var r = 0; r < emu.rows; r++) emu.rowText(r)];
+
+  String _snapText(List<String> rows, int cx, int cy, Set<int> changed) {
+    final b = StringBuffer('cursor col=$cx row=$cy\n');
+    for (var r = 0; r < rows.length; r++) {
+      final t = rows[r].trimRight();
+      if (t.isEmpty) continue;
+      b.writeln('${changed.contains(r) ? '*' : ' '}${r.toString().padLeft(2, '0')}|$t');
     }
+    return b.toString();
+  }
+
+  /// After an F-key, records what the host did and keeps a before/after copy of
+  /// the screen in the log (rows that changed are starred). If the only change is
+  /// extra characters in the field under the cursor, the host did not recognise
+  /// the key codes and typed them as text (the "[13" problem) - say so.
+  Future<FKeyReaction> _watchReaction(String label, List<int> sent, {int? notifyIgnored}) async {
+    final before = _rows();
+    final cx0 = emu.cx, cy0 = emu.cy;
+    await _settle(wait: settlePatient);
+    final after = _rows();
+    final changed = <int>{
+      for (var r = 0; r < emu.rows; r++)
+        if (after[r] != before[r]) r,
+    };
+    final latency = lastLatencyMs;
+    int ink(String t) => t.replaceAll(' ', '').length;
+    FKeyReaction result;
     if (changed.isEmpty) {
-      AppLog.instance.add('HOST', '$label: screen did not change');
+      result = FKeyReaction.none;
+      AppLog.instance.add('HOST', '$label: screen did not change (host answered ${latency == 0 ? 'nothing' : '${latency}ms'}, cursor $cx0,$cy0 -> ${emu.cx},${emu.cy})');
+    } else if (changed.length == 1 && changed.first == cy0 && ink(after[cy0]) > ink(before[cy0])) {
+      result = FKeyReaction.typed;
+      AppLog.instance.add('HOST', '$label: host TYPED characters into the field - key codes not recognised');
+    } else {
+      result = FKeyReaction.changed;
+      AppLog.instance.add('HOST', '$label: screen changed (${changed.length} rows, ${latency}ms)');
+    }
+    AppLog.instance.snapshot(
+      '$label  ${hexBytes(sent)}  -> ${result.name}',
+      'BEFORE  ${_snapText(before, cx0, cy0, changed)}AFTER   ${_snapText(after, emu.cx, emu.cy, changed)}',
+    );
+    if (notifyIgnored != null) _reportIgnored(label, sent, result, notifyIgnored);
+    return result;
+  }
+
+  /// Tells the user (status bar + "Find code" hint) that F[n] had no effect.
+  void _reportIgnored(String label, List<int> sent, FKeyReaction result, int n) {
+    if (result == FKeyReaction.changed) return;
+    lastSent = result == FKeyReaction.typed
+        ? '$label not recognised by host - menu > Find F-key codes'
+        : '$label: host did not react (sent ${hexBytes(sent)}) - fields missing? menu > Find F-key codes';
+    notifyListeners();
+    onFKeyIgnored?.call(n);
+  }
+
+  // ------------------------------------------------- F-key via its button
+
+  /// F-keys whose code made the host react this session: never second-guessed.
+  final Set<int> _fkeyCodeWorks = {};
+
+  /// F-keys whose code the host ignored this session while their on-screen
+  /// button worked with Enter: later presses go straight to the button.
+  final Set<int> _fkeyViaButton = {};
+
+  void _forgetFKeyLearning() {
+    _fkeyCodeWorks.clear();
+    _fkeyViaButton.clear();
+  }
+
+  /// Presses F[n] the way the user means it (key bar, hardware key, tapped label).
+  ///
+  /// Sends the F-key code first. If the host shows no reaction and the screen has
+  /// an "[Fn ...]" button, does what is proven to work on the client's SAP RF host
+  /// when a code is not mapped: moves the cursor onto that button and presses
+  /// Enter. [row]/[col] locate the tapped label, if the key came from a tap.
+  Future<void> pressFKey(int n, {int? row, int? col}) async {
+    if (state != SessionState.connected) return;
+    final k = TermKey.values[n - 1];
+    final label = k.label;
+
+    if (_fkeyViaButton.contains(n) && !_navBusy) {
+      final b = _findFKeyButton(n, row: row, col: col);
+      if (b != null) {
+        AppLog.instance.add('KEYS', '$label: host ignored its code earlier - pressing the "${b.text}" button instead');
+        final ok = await _pressFKeyButton(n, b, _rows());
+        lastSent = ok ? '$label  →  "${b.text}" button + Enter' : '$label: could not reach the "${b.text}" button';
+        notifyListeners();
+        return;
+      }
+    }
+
+    final bytes = KeyMap.bytes(
+      k,
+      config.termType,
+      appCursor: emu.appCursor,
+      backspaceDel: config.backspaceDel,
+      overrides: overrides,
+      style: fkeyStyle,
+    );
+    final before = _rows();
+    sendBytes(bytes, label: label);
+    final r = await _watchReaction(label, bytes);
+    if (r == FKeyReaction.changed) {
+      _fkeyCodeWorks.add(n);
       return;
     }
-    int ink(String t) => t.replaceAll(' ', '').length;
-    if (changed.length == 1 && changed.first == cy0 && ink(emu.rowText(cy0)) > ink(before[cy0])) {
-      AppLog.instance.add('HOST', '$label: host TYPED characters into the field - key codes not recognised');
-      lastSent = '$label not recognised by host - menu > F-key codes, try another set';
-      notifyListeners();
-    } else {
-      AppLog.instance.add('HOST', '$label: screen changed (${changed.length} rows)');
+    if (r == FKeyReaction.none && !_fkeyCodeWorks.contains(n) && !_navBusy) {
+      final b = _findFKeyButton(n, row: row, col: col);
+      if (b != null) {
+        AppLog.instance.add('KEYS', '$label: no reaction to ${hexBytes(bytes)} - trying the "${b.text}" button with Enter');
+        if (await _pressFKeyButton(n, b, before)) {
+          _fkeyViaButton.add(n);
+          lastSent = '$label code ${hexBytes(bytes)} not recognised - pressed "${b.text}" with Enter instead';
+          AppLog.instance.add('KEYS', '$label: button + Enter worked; later $label presses use the button (this session)');
+          notifyListeners();
+          return;
+        }
+      }
     }
+    _reportIgnored(label, bytes, r, n);
+  }
+
+  /// The "[Fn ...]" button for F[n] on screen: the tapped one when [row]/[col]
+  /// are given, otherwise the first bracketed one (or any label).
+  ({int row, int s, int e, String text})? _findFKeyButton(int n, {int? row, int? col}) {
+    ({int row, int s, int e, String text}) make(int r, (int, int, int) z) {
+      final t = emu.rowText(r);
+      return (row: r, s: z.$2, e: z.$3, text: t.substring(z.$2, z.$3 + 1).trim());
+    }
+
+    if (row != null && col != null) {
+      for (final z in _fKeyZones(emu.rowText(row))) {
+        if (z.$1 == n && col >= z.$2 - 1 && col <= z.$3 + 1) return make(row, z);
+      }
+    }
+    ({int row, int s, int e, String text})? any;
+    for (var r = 0; r < emu.rows; r++) {
+      final t = emu.rowText(r);
+      for (final z in _fKeyZones(t)) {
+        if (z.$1 != n) continue;
+        if (t[z.$2] == '[') return make(r, z);
+        any ??= make(r, z);
+      }
+    }
+    return any;
+  }
+
+  /// Moves the cursor onto the button at [row] cols [s]..[e] (SAP RF hosts put
+  /// the cursor inside a focused button), checking where the host really put it
+  /// after every key: Up/Down towards the row first, then Tab round the screen.
+  /// Stops when the cursor comes back to a place it has already been.
+  Future<bool> _gotoButton(int row, int s, int e) async {
+    bool inZone() => emu.cy == row && emu.cx >= s - 1 && emu.cx <= e + 1;
+    for (final useTab in [false, true]) {
+      final seen = <int>{};
+      for (var step = 0; step < 20 && !inZone(); step++) {
+        if (!seen.add(emu.cy * 1000 + emu.cx)) break;
+        final List<int> key;
+        final String name;
+        if (useTab) {
+          key = const [9];
+          name = 'Tab';
+        } else {
+          if (emu.cy == row) break; // right row, wrong item: arrows cannot pick it
+          final down = row > emu.cy;
+          key = KeyMap.bytes(down ? TermKey.down : TermKey.up, config.termType,
+              appCursor: emu.appCursor, overrides: overrides);
+          name = down ? 'Down' : 'Up';
+        }
+        final x0 = emu.cx, y0 = emu.cy;
+        sendBytes(key, label: 'Button → $name');
+        await _settle();
+        final moved = await _movedAfterWait(x0, y0);
+        AppLog.instance.add('NAV', 'to button: $name cursor $x0,$y0 -> ${emu.cx},${emu.cy} (button row $row cols $s-$e)');
+        if (!moved) break;
+      }
+      if (inZone()) return true;
+    }
+    return inZone();
+  }
+
+  /// Goes to F[n]'s button [b] and presses Enter - only if the screen is still
+  /// the one the F-key was pressed on ([before]), so a late answer from the host
+  /// can never make this press Enter on a different screen.
+  Future<bool> _pressFKeyButton(int n, ({int row, int s, int e, String text}) b, List<String> before) async {
+    _navBusy = true;
+    try {
+      if (!await _gotoButton(b.row, b.s, b.e)) {
+        AppLog.instance.add('NAV', 'F$n: could not put the cursor on "${b.text}" (cursor ${emu.cx},${emu.cy})');
+        return false;
+      }
+      final now = _rows();
+      var differ = 0;
+      for (var r = 0; r < emu.rows; r++) {
+        if (now[r] != before[r]) differ++;
+      }
+      if (now[b.row].substring(b.s, b.e + 1).trim() != b.text || differ > 2) {
+        AppLog.instance.add('NAV', 'F$n: screen changed while moving to the button - Enter NOT sent');
+        return false;
+      }
+      final enter = KeyMap.bytes(TermKey.enter, config.termType, overrides: overrides);
+      sendBytes(enter, label: 'F$n button → Enter');
+      return await _watchReaction('F$n button+Enter', enter) == FKeyReaction.changed;
+    } finally {
+      _navBusy = false;
+    }
+  }
+
+  /// Sends one candidate code for F[n] and reports whether the host reacted.
+  /// Used by "Find F-key codes"; the key's saved code is not changed.
+  Future<FKeyReaction> probeFKey(int n, List<int> bytes, String name) async {
+    if (state != SessionState.connected) return FKeyReaction.none;
+    sendBytes(bytes, label: 'PROBE F$n $name');
+    final r = await _watchReaction('F$n probe $name', bytes);
+    final t = DateTime.now();
+    String two(int v) => v.toString().padLeft(2, '0');
+    probeResults.add('${two(t.hour)}:${two(t.minute)}:${two(t.second)}  F$n  ${hexBytes(bytes).padRight(15)}  '
+        '${r == FKeyReaction.changed ? 'HOST REACTED' : r == FKeyReaction.typed ? 'typed as text' : 'no reaction'}  ($name)');
+    return r;
+  }
+
+  /// Saves [bytes] as the code for F[n] (a per-key override, kept for this
+  /// terminal type) so that F[n] keeps working on the host.
+  Future<void> setFKeyCode(int n, List<int> bytes) async {
+    final k = TermKey.values[n - 1];
+    final o = Map<String, String>.from(overrides)..[k.name] = KeyMap.formatEscapes(bytes);
+    overrides = o;
+    _fkeyCodeWorks.remove(n);
+    _fkeyViaButton.remove(n);
+    AppLog.instance.add('KEYS', 'F$n code saved: ${hexBytes(bytes)}');
+    notifyListeners();
+    await KeyOverrideStore.save(config.termType, o);
   }
 
   void sendText(String text) {
@@ -230,6 +453,18 @@ class TerminalSession extends ChangeNotifier {
   /// The label is the F-number plus the words after it, up to "]", the next
   /// label, or a double space - so tapping "Clear" works as well as "F2".
   int? fKeyAt(String text, int col) {
+    final zones = _fKeyZones(text);
+    for (final z in zones) {
+      if (col >= z.$2 && col <= z.$3) return z.$1;
+    }
+    for (final z in zones) {
+      if (col >= z.$2 - 1 && col <= z.$3 + 1) return z.$1;
+    }
+    return null;
+  }
+
+  /// Every F-key label on a row: (F-number, start col, end col inclusive).
+  List<(int, int, int)> _fKeyZones(String text) {
     final zones = <(int, int, int)>[];
     for (final m in _fKey.allMatches(text)) {
       var s = m.start;
@@ -254,13 +489,7 @@ class TerminalSession extends ChangeNotifier {
       }
       zones.add((int.parse(m.group(1)!), s, e - 1));
     }
-    for (final z in zones) {
-      if (col >= z.$2 && col <= z.$3) return z.$1;
-    }
-    for (final z in zones) {
-      if (col >= z.$2 - 1 && col <= z.$3 + 1) return z.$1;
-    }
-    return null;
+    return zones;
   }
 
   /// Handles a tap on terminal cell ([col],[row]).
@@ -282,7 +511,7 @@ class TerminalSession extends ChangeNotifier {
       final fk = fKeyAt(text, col);
       if (fk != null) {
         AppLog.instance.add('TAP', 'F$fk label');
-        sendKey(TermKey.values[fk - 1]);
+        pressFKey(fk, row: row, col: col);
         return;
       }
 
@@ -360,28 +589,62 @@ class TerminalSession extends ChangeNotifier {
     }
   }
 
-  /// Waits for the host to answer a key: up to 450 ms for the first change on
-  /// screen, then until the screen has been quiet for 80 ms.
-  Future<void> _settle() {
+  /// How long to wait for the host's first answer to a key, and how long the
+  /// screen must then stay quiet. The client's live host (over VPN) answers in
+  /// well over 450 ms at times; reading the cursor too early made the app send
+  /// extra keys and land in the wrong field / column.
+  Duration settleFirst = const Duration(milliseconds: 1200);
+  Duration settleQuiet = const Duration(milliseconds: 220);
+  Duration settlePatient = const Duration(milliseconds: 2500);
+  static const Duration _settleHardCap = Duration(milliseconds: 4000);
+
+  /// Milliseconds the host took to start answering the last key (0 = no answer).
+  int lastLatencyMs = 0;
+
+  /// Waits for the host to answer a key: up to [wait] (default [settleFirst]) for
+  /// the first change on screen, then until the screen has been quiet for
+  /// [settleQuiet] (never longer than 4 s in total).
+  Future<void> _settle({Duration? wait}) {
     final done = Completer<void>();
+    final sw = Stopwatch()..start();
     Timer? quiet;
     Timer? first;
+    Timer? cap;
+    var answered = false;
+    lastLatencyMs = 0;
     late VoidCallback listener;
     void finish() {
       if (done.isCompleted) return;
       quiet?.cancel();
       first?.cancel();
+      cap?.cancel();
       emu.removeListener(listener);
       done.complete();
     }
 
     listener = () {
+      if (!answered) {
+        answered = true;
+        lastLatencyMs = sw.elapsedMilliseconds;
+        first?.cancel();
+        cap = Timer(_settleHardCap, finish);
+      }
       quiet?.cancel();
-      quiet = Timer(const Duration(milliseconds: 80), finish);
+      quiet = Timer(settleQuiet, finish);
     };
-    first = Timer(const Duration(milliseconds: 450), finish);
+    first = Timer(wait ?? settleFirst, finish);
     emu.addListener(listener);
     return done.future;
+  }
+
+  /// The cursor did not move after a key. Before believing that, give a slow host
+  /// extra time to answer; returns true if the cursor moved in the meantime.
+  Future<bool> _movedAfterWait(int cx0, int cy0) async {
+    if (emu.cx != cx0 || emu.cy != cy0) return true;
+    await _settle(wait: settlePatient);
+    final moved = emu.cx != cx0 || emu.cy != cy0;
+    AppLog.instance.add('NAV', 'waited for a late reply: ${moved ? 'cursor moved to ${emu.cx},${emu.cy}' : 'host really ignored the key'}');
+    return moved;
   }
 
   /// Moves the cursor vertically to [target] one key at a time, checking where
@@ -402,9 +665,10 @@ class TerminalSession extends ChangeNotifier {
       }
       steps++;
       await _settle();
+      final moved = await _movedAfterWait(cx0, cy0);
       final cx1 = emu.cx, cy1 = emu.cy;
-      AppLog.instance.add('NAV', 'step ${useTab ? 'tab' : down ? 'down' : 'up'}: cursor $cx0,$cy0 -> $cx1,$cy1 (target row $target)');
-      if (cx1 == cx0 && cy1 == cy0) {
+      AppLog.instance.add('NAV', 'step ${useTab ? 'tab' : down ? 'down' : 'up'}: cursor $cx0,$cy0 -> $cx1,$cy1 (target row $target, host ${lastLatencyMs}ms)');
+      if (!moved) {
         // Host ignored the key: try Tab once, otherwise give up.
         if (!triedTab && !useTab) {
           triedTab = true;
@@ -478,8 +742,10 @@ class TerminalSession extends ChangeNotifier {
       final cx0 = emu.cx, cy0 = emu.cy;
       sendBytes(useTab ? const [9] : _shiftTab, label: 'Touch → ${useTab ? 'Tab' : 'Shift+Tab'}');
       await _settle();
-      AppLog.instance.add('NAV', '${useTab ? 'tab' : 'shift-tab'}: cursor $cx0,$cy0 -> ${emu.cx},${emu.cy} (target row ${target.$1} field $t)');
-      if (emu.cx == cx0 && emu.cy == cy0) {
+      final latency = lastLatencyMs;
+      final moved = await _movedAfterWait(cx0, cy0);
+      AppLog.instance.add('NAV', '${useTab ? 'tab' : 'shift-tab'}: cursor $cx0,$cy0 -> ${emu.cx},${emu.cy} (target row ${target.$1} field $t, host ${latency}ms)');
+      if (!moved) {
         failedKeys++;
         if (failedKeys >= 2) break;
         continue;
@@ -519,14 +785,96 @@ class TerminalSession extends ChangeNotifier {
       sendBytes(seq, label: 'Touch → ${dx.abs()}x ${dx < 0 ? 'left' : 'right'}');
       total += dx.abs();
       await _settle();
-      AppLog.instance.add('NAV', 'in-field move: cursor $x0 -> ${emu.cx},${emu.cy} (wanted col $target)');
-      if (emu.cx == x0 && emu.cy == row) break; // host ignores left/right here
+      final latency = lastLatencyMs;
+      final moved = emu.cy != row || await _movedAfterWait(x0, row);
+      AppLog.instance.add('NAV', 'in-field move: cursor $x0 -> ${emu.cx},${emu.cy} (wanted col $target, host ${latency}ms)');
+      if (!moved) break; // host ignores left/right here
     }
     if (emu.cy != row || emu.cx < span.$1 || emu.cx > span.$2) {
       AppLog.instance.add('NAV', 'cursor left the field - returning');
       await _gotoField(row, span.$1);
     }
     return total;
+  }
+
+  /// Moves the cursor left/right inside row [row] to column [x], checking where it
+  /// really is after each batch of keys (the host may be slow). True on success.
+  Future<bool> _cursorXTo(int row, int x) async {
+    for (var pass = 0; pass < 3; pass++) {
+      final dx = x - emu.cx;
+      if (emu.cy != row) return false;
+      if (dx == 0) return true;
+      final b = KeyMap.bytes(dx < 0 ? TermKey.left : TermKey.right, config.termType,
+          appCursor: emu.appCursor, overrides: overrides);
+      final seq = <int>[];
+      for (var i = 0; i < dx.abs().clamp(0, 80); i++) {
+        seq.addAll(b);
+      }
+      final x0 = emu.cx;
+      sendBytes(seq, label: 'Clear field → ${dx.abs()}x ${dx < 0 ? 'left' : 'right'}');
+      await _settle();
+      if (emu.cy == row && !await _movedAfterWait(x0, row)) return false;
+    }
+    return emu.cy == row && emu.cx == x;
+  }
+
+  /// Clears the input field under the cursor by itself (does not depend on what
+  /// the host's F2 "Clr" does): goes to the start of the field, overwrites it
+  /// with spaces, and puts the cursor back at the start. If the host jumps to
+  /// the next field when the last character is typed, comes back with Shift+Tab.
+  /// Returns true when the field is empty afterwards.
+  Future<bool> clearField() async {
+    if (state != SessionState.connected || _navBusy) return false;
+    _navBusy = true;
+    try {
+      final row = emu.cy;
+      final span = emu.fieldSpan(row, emu.cx);
+      if (span == null || emu.cx < span.$1 || emu.cx > span.$2) {
+        lastSent = 'Clear field: put the cursor in a field first';
+        AppLog.instance.add('NAV', 'clear field: cursor ${emu.cx},${emu.cy} is not in a field');
+        notifyListeners();
+        return false;
+      }
+      final (start, end) = span;
+      final width = end - start + 1;
+      bool blank() => emu.rowText(row).substring(start, end + 1).trim().isEmpty;
+      AppLog.instance.add('NAV', 'clear field: row $row cols $start-$end, cursor ${emu.cx}');
+      if (!await _cursorXTo(row, start)) {
+        AppLog.instance.add('NAV', 'clear field: could not reach the field start');
+      }
+      if (emu.cy == row && emu.cx == start && !blank()) {
+        sendBytes(List<int>.filled(width, 0x20), label: 'Clear field ($width spaces)');
+        await _settle();
+        await _movedAfterWait(start, row); // slow host: give it time to finish echoing
+        // Auto-skip: typing the last character may have jumped to the next field.
+        for (var i = 0; i < 2 && (emu.cy != row || emu.cx < start || emu.cx > end); i++) {
+          final x0 = emu.cx, y0 = emu.cy;
+          sendBytes(_shiftTab, label: 'Clear field → back');
+          await _settle();
+          await _movedAfterWait(x0, y0);
+        }
+        if (emu.cy == row && emu.cx != start) await _cursorXTo(row, start);
+        if (!blank()) {
+          // Host refused spaces (e.g. numeric field): try Delete from the start.
+          final del = KeyMap.bytes(TermKey.delete, config.termType, overrides: overrides);
+          final seq = <int>[];
+          for (var i = 0; i < width; i++) {
+            seq.addAll(del);
+          }
+          if (emu.cy == row && emu.cx == start) {
+            sendBytes(seq, label: 'Clear field (Delete x$width)');
+            await _settle();
+          }
+        }
+      }
+      final ok = blank();
+      lastSent = ok ? 'Field cleared' : 'Clear field: host did not accept it (menu > Send log)';
+      AppLog.instance.add('NAV', 'clear field: ${ok ? 'done' : 'FAILED'}, cursor ${emu.cx},${emu.cy}');
+      notifyListeners();
+      return ok;
+    } finally {
+      _navBusy = false;
+    }
   }
 
   Future<void> _navigateTo(int col, int row) async {
@@ -623,8 +971,34 @@ class TerminalSession extends ChangeNotifier {
       '  ${config.cols}x${config.rows}  touch ${touchLabel(touchMode)}  text ${textSizeLabel(textSize)}';
 
   /// Text at the top of an exported log (no passwords).
+  /// Every "Find F-key codes" try this session, one line each, for the log header.
+  final List<String> probeResults = [];
+
+  /// The bytes each F-key sends right now (code set + per-key overrides), and
+  /// which keys this session pressed through their on-screen button instead.
+  String fKeyCodesReport() {
+    final b = StringBuffer('F-key code set: ${fkeyStyle.name} (${fkeyStyleLabel(fkeyStyle)})\n');
+    for (var n = 1; n <= 12; n++) {
+      final k = TermKey.values[n - 1];
+      final bytes = KeyMap.bytes(k, config.termType, overrides: overrides, style: fkeyStyle);
+      final tags = [
+        if (overrides.containsKey(k.name)) 'own code',
+        if (_fkeyCodeWorks.contains(n)) 'code worked',
+        if (_fkeyViaButton.contains(n)) 'code IGNORED - used button+Enter',
+      ];
+      b.writeln('  F$n  ${hexBytes(bytes).padRight(15)}${tags.isEmpty ? '' : '  ${tags.join(', ')}'}');
+    }
+    b.writeln('F-key probe results (Find F-key codes):');
+    if (probeResults.isEmpty) b.writeln('  (none run)');
+    for (final p in probeResults) {
+      b.writeln('  $p');
+    }
+    return b.toString();
+  }
+
   String logHeader() => 'app $kBuildTag\nandroid ${Platform.operatingSystemVersion}\n${_summary()}\n'
-      'state $state  cursor ${emu.cx},${emu.cy}  utf8 ${config.utf8}  backspace ${config.backspaceDel ? '7F' : '08'}';
+      'state $state  cursor ${emu.cx},${emu.cy}  utf8 ${config.utf8}  backspace ${config.backspaceDel ? '7F' : '08'}\n'
+      '${fKeyCodesReport()}';
 
   String exportLog() => AppLog.instance.export(header: logHeader(), screen: emu.dumpScreen());
 }

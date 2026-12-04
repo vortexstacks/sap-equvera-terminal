@@ -1,5 +1,5 @@
 /// Build label shown at the top of every exported log.
-const String kBuildTag = 'v8.1 (2026-11-25)';
+const String kBuildTag = 'v8.5 (2026-12-04)';
 
 /// In-app activity log. Kept in memory (last ~3000 events) and exported with
 /// menu > "Send log to support", which copies a ready-to-paste report.
@@ -39,7 +39,18 @@ class AppLog {
     unhandled[s] = (unhandled[s] ?? 0) + 1;
   }
 
+  /// Before/after copies of the screen around F-key presses (last 10 kept).
+  final List<String> _snaps = [];
+  List<String> get snapshots => List.unmodifiable(_snaps);
+
+  void snapshot(String title, String body) {
+    final t = DateTime.now();
+    _snaps.add('[${_two(t.hour)}:${_two(t.minute)}:${_two(t.second)}] $title\n$body');
+    if (_snaps.length > 10) _snaps.removeAt(0);
+  }
+
   void clear() {
+    _snaps.clear();
     _lines.clear();
     _rx.clear();
     unhandled.clear();
@@ -54,6 +65,16 @@ class AppLog {
     final start = _lines.length > 1500 ? _lines.length - 1500 : 0;
     for (var i = start; i < _lines.length; i++) {
       b.writeln(_lines[i]);
+    }
+    b
+      ..writeln()
+      ..writeln('--- F-key snapshots: screen before / after (changed rows starred) ---');
+    if (_snaps.isEmpty) {
+      b.writeln('(none)');
+    } else {
+      for (final s in _snaps) {
+        b.writeln(s);
+      }
     }
     b
       ..writeln()

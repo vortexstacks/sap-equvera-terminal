@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'fkey_dialog.dart';
+import 'fkey_probe.dart';
 import 'key_panel.dart';
 import 'keymap.dart';
 import 'models.dart';
@@ -59,6 +60,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
     super.initState();
     session = TerminalSession(widget.config);
     focus.onKeyEvent = _onKey;
+    session.onFKeyIgnored = _fKeyIgnored;
     session.connect();
   }
 
@@ -76,7 +78,11 @@ class _TerminalScreenState extends State<TerminalScreen> {
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     final tk = _hw[e.logicalKey];
     if (tk != null) {
-      session.sendKey(tk);
+      if (tk.isFunction) {
+        session.pressFKey(tk.index + 1);
+      } else {
+        session.sendKey(tk);
+      }
       return KeyEventResult.handled;
     }
     if (HardwareKeyboard.instance.isControlPressed && e.character != null && e.character!.isNotEmpty) {
@@ -124,12 +130,37 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
   // ------------------------------------------------------------- menu
 
+  Future<void> _openProbe(int n) async {
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => FKeyProbeSheet(session: session, initialKey: n),
+    );
+  }
+
+  DateTime _lastIgnoredHint = DateTime.fromMillisecondsSinceEpoch(0);
+
+  void _fKeyIgnored(int n) {
+    if (!mounted) return;
+    final now = DateTime.now();
+    if (now.difference(_lastIgnoredHint) < const Duration(seconds: 8)) return;
+    _lastIgnoredHint = now;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        duration: const Duration(seconds: 8),
+        content: Text('Host did not react to F$n. If the form is complete, the host may use a different code.'),
+        action: SnackBarAction(label: 'Find code', onPressed: () => _openProbe(n)),
+      ));
+  }
+
   Future<void> _menu(String v) async {
     switch (v) {
       case 'keys':
         final saved = await showDialog<bool>(
           context: context,
-          builder: (_) => FKeyDialog(type: widget.config.termType),
+          builder: (_) => FKeyDialog(type: widget.config.termType, style: session.fkeyStyle),
         );
         if (saved == true) await session.reloadOverrides();
         break;
@@ -158,6 +189,12 @@ class _TerminalScreenState extends State<TerminalScreen> {
           ),
         );
         if (picked != null) await session.setFKeyStyle(picked);
+        break;
+      case 'clrfld':
+        await session.clearField();
+        break;
+      case 'probe':
+        await _openProbe(5); // F5 "Detail" is harmless to probe; F7 confirms a TO
         break;
       case 'bytes':
         session.toggleShowBytes();
@@ -295,6 +332,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
             onSelected: _menu,
             itemBuilder: (_) => [
               PopupMenuItem(value: 'fstyle', child: Text('F-key code set: ${session.fkeyStyle.name}')),
+              const PopupMenuItem(value: 'clrfld', child: Text('Clear field under cursor')),
+              const PopupMenuItem(value: 'probe', child: Text('Find F-key codes (test on host)…')),
               const PopupMenuItem(value: 'keys', child: Text('F-key codes (edit)…')),
               PopupMenuItem(
                 value: 'bytes',
